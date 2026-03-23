@@ -47,6 +47,12 @@
       <summary>Conn details window dimensions</summary>
       <description>Connection details window dimensions</description>
     </key>
+
+    <key name="folder-data" type="s">
+      <default>''</default>
+      <summary>JSON-encoded folder hierarchy and VM placement</summary>
+      <description>Stores folder structure and VM-to-folder assignments as JSON. Format: {"folders": [{"id": "...", "name": "...", "parent": null}], "vm_placements": {"vm-uuid": "folder-id"}}</description>
+    </key>
   </schema>
 
 
