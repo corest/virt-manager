@@ -17,6 +17,7 @@ from .lib import uiutil
 from .baseclass import vmmGObjectUI
 from .connmanager import vmmConnectionManager
 from .engine import vmmEngine
+from .folder import vmmFolder
 from .lib.graphwidgets import CellRendererSparkline
 
 # Number of data points for performance graphs
@@ -35,7 +36,9 @@ GRAPH_LEN = 40
     ROW_IS_VM_RUNNING,
     ROW_COLOR,
     ROW_INSPECTION_OS_ICON,
-) = range(11)
+    ROW_IS_FOLDER,
+    ROW_FOLDER_ID,
+) = range(13)
 
 # Columns in the tree view
 (COL_NAME, COL_GUEST_CPU, COL_HOST_CPU, COL_MEM, COL_DISK, COL_NETWORK) = range(6)
@@ -96,6 +99,8 @@ class vmmManager(vmmGObjectUI):
         self.connmenu = Gtk.Menu()
         self.connmenu.get_accessible().set_name("conn-menu")
         self.connmenu_items = {}
+        self._dnd_source_ref = None
+        self._pending_vm_folder = None  # (conn_uri, folder_id) for next new VM
 
         self.builder.connect_signals(
             {
@@ -202,6 +207,8 @@ class vmmManager(vmmGObjectUI):
         self.connmenu.destroy()
         self.connmenu = None
         self.connmenu_items = None
+        self.foldermenu.destroy()
+        self.foldermenu = None
 
         if self._window_size:
             self.config.set_manager_window_size(*self._window_size)
@@ -277,23 +284,51 @@ class vmmManager(vmmGObjectUI):
             c.set_homogeneous(False)
 
     def init_context_menus(self):
-        def add_to_menu(idx, text, cb):
+        def add_to_menu(menu, items_dict, idx, text, cb):
             item = Gtk.MenuItem.new_with_mnemonic(text)
             if cb:
                 item.connect("activate", cb)
             item.get_accessible().set_name("conn-%s" % idx)
-            self.connmenu.add(item)
-            self.connmenu_items[idx] = item
+            menu.add(item)
+            if items_dict is not None:
+                items_dict[idx] = item
 
         # Build connection context menu
-        add_to_menu("create", _("_New"), self.new_vm)
-        add_to_menu("connect", _("_Connect"), self.open_conn)
-        add_to_menu("disconnect", _("Dis_connect"), self.close_conn)
+        add_to_menu(self.connmenu, self.connmenu_items,
+                    "create", _("_New"), self.new_vm)
+        add_to_menu(self.connmenu, self.connmenu_items,
+                    "newfolder", _("New _Folder"), self._new_folder_cb)
+        add_to_menu(self.connmenu, self.connmenu_items,
+                    "connect", _("_Connect"), self.open_conn)
+        add_to_menu(self.connmenu, self.connmenu_items,
+                    "disconnect", _("Dis_connect"), self.close_conn)
         self.connmenu.add(Gtk.SeparatorMenuItem())
-        add_to_menu("delete", _("De_lete"), self.do_delete)
+        add_to_menu(self.connmenu, self.connmenu_items,
+                    "delete", _("De_lete"), self.do_delete)
         self.connmenu.add(Gtk.SeparatorMenuItem())
-        add_to_menu("details", _("_Details"), self.show_host)
+        add_to_menu(self.connmenu, self.connmenu_items,
+                    "details", _("_Details"), self.show_host)
         self.connmenu.show_all()
+
+        # Build folder context menu
+        self.foldermenu = Gtk.Menu()
+        self.foldermenu.get_accessible().set_name("folder-menu")
+
+        add_to_menu(self.foldermenu, None,
+                    "folder-newvm", _("_New VM"),
+                    self._folder_new_vm_cb)
+        add_to_menu(self.foldermenu, None,
+                    "folder-subfolder", _("New Sub_folder"),
+                    self._new_subfolder_cb)
+        self.foldermenu.add(Gtk.SeparatorMenuItem())
+        add_to_menu(self.foldermenu, None,
+                    "folder-rename", _("_Rename"),
+                    self._rename_folder_cb)
+        self.foldermenu.add(Gtk.SeparatorMenuItem())
+        add_to_menu(self.foldermenu, None,
+                    "folder-delete", _("_Delete Folder"),
+                    self._delete_folder_cb)
+        self.foldermenu.show_all()
 
     def init_vmlist(self):
         vmlist = self.widget("vm-list")
@@ -311,12 +346,14 @@ class vmmManager(vmmGObjectUI):
         rowtypes.insert(ROW_IS_VM_RUNNING, bool)  # if VM is running
         rowtypes.insert(ROW_COLOR, str)  # row markup color string
         rowtypes.insert(ROW_INSPECTION_OS_ICON, GdkPixbuf.Pixbuf)  # OS icon
+        rowtypes.insert(ROW_IS_FOLDER, bool)  # if row is a folder
+        rowtypes.insert(ROW_FOLDER_ID, str)  # folder UUID
 
         model = Gtk.TreeStore(*rowtypes)
         vmlist.set_model(model)
         vmlist.set_tooltip_column(ROW_HINT)
         vmlist.set_headers_visible(True)
-        vmlist.set_level_indentation(-(_style_get_prop(vmlist, "expander-size") + 3))
+        vmlist.set_level_indentation(4)
 
         nameCol = Gtk.TreeViewColumn(_("Name"))
         nameCol.set_expand(True)
@@ -325,6 +362,12 @@ class vmmManager(vmmGObjectUI):
         nameCol.set_sort_column_id(COL_NAME)
 
         vmlist.append_column(nameCol)
+
+        folder_icon = Gtk.CellRendererPixbuf()
+        folder_icon.set_property("stock-size", Gtk.IconSize.DND)
+        folder_icon.set_property("icon-name", "folder")
+        nameCol.pack_start(folder_icon, False)
+        nameCol.add_attribute(folder_icon, "visible", ROW_IS_FOLDER)
 
         status_icon = Gtk.CellRendererPixbuf()
         status_icon.set_property("stock-size", Gtk.IconSize.DND)
@@ -381,6 +424,21 @@ class vmmManager(vmmGObjectUI):
         model.set_sort_func(COL_NETWORK, self.vmlist_network_usage_sorter)
         model.set_sort_column_id(COL_NAME, Gtk.SortType.ASCENDING)
 
+        # Drag-and-drop for moving VMs/folders
+        DND_TARGET_VMLIST = 0
+        target_entries = [Gtk.TargetEntry.new(
+            "vmlist-row", Gtk.TargetFlags.SAME_WIDGET, DND_TARGET_VMLIST)]
+        vmlist.enable_model_drag_source(
+            Gdk.ModifierType.BUTTON1_MASK,
+            target_entries,
+            Gdk.DragAction.MOVE)
+        vmlist.enable_model_drag_dest(
+            target_entries,
+            Gdk.DragAction.MOVE)
+        vmlist.connect("drag-data-get", self._dnd_data_get)
+        vmlist.connect("drag-data-received", self._dnd_data_received)
+        vmlist.connect("drag-motion", self._dnd_drag_motion)
+
     ##################
     # Helper methods #
     ##################
@@ -394,7 +452,7 @@ class vmmManager(vmmGObjectUI):
 
     def current_vm(self):
         row = self.current_row()
-        if not row or row[ROW_IS_CONN]:
+        if not row or row[ROW_IS_CONN] or row[ROW_IS_FOLDER]:
             return None
 
         return row[ROW_HANDLE]
@@ -403,10 +461,7 @@ class vmmManager(vmmGObjectUI):
         row = self.current_row()
         if not row:
             return None
-        handle = row[ROW_HANDLE]
-        if row[ROW_IS_CONN]:
-            return handle
-        return handle.conn
+        return self._get_conn_for_row(row)
 
     def get_row(self, conn_or_vm):
         def _walk(model, rowiter, obj):
@@ -466,15 +521,87 @@ class vmmManager(vmmGObjectUI):
     def show_vm(self, _src):
         vmmenu.VMActionUI.show(self, self.current_vm())
 
+    def _new_folder_cb(self, _src):
+        conn = self.current_conn()
+        if conn is None or conn.is_disconnected():
+            return
+        row = self.current_row()
+        parent = None
+        if row and row[ROW_IS_CONN]:
+            parent = None
+        self._show_new_folder_dialog(conn, parent)
+
+    def _new_subfolder_cb(self, _src):
+        conn = self.current_conn()
+        row = self.current_row()
+        if conn is None or row is None or not row[ROW_IS_FOLDER]:
+            return
+        self._show_new_folder_dialog(conn, row)
+
+    def _show_new_folder_dialog(self, conn, parent_row):
+        dialog = Gtk.MessageDialog(
+            transient_for=self.topwin,
+            modal=True,
+            message_type=Gtk.MessageType.QUESTION,
+            buttons=Gtk.ButtonsType.OK_CANCEL,
+            text=_("New folder name"))
+        dialog.set_default_response(Gtk.ResponseType.OK)
+
+        entry = Gtk.Entry()
+        entry.set_text(_("New Folder"))
+        entry.set_activates_default(True)
+        entry.select_region(0, -1)
+        dialog.get_content_area().pack_start(entry, True, True, 0)
+        entry.show()
+
+        response = dialog.run()
+        name = entry.get_text().strip()
+        dialog.destroy()
+
+        if response != Gtk.ResponseType.OK or not name:
+            return
+        self._add_folder(conn, name, parent_row)
+
+    def _rename_folder_cb(self, _src):
+        row = self.current_row()
+        if row is None or not row[ROW_IS_FOLDER]:
+            return
+        self._rename_folder(row)
+
+    def _delete_folder_cb(self, _src):
+        row = self.current_row()
+        if row is None or not row[ROW_IS_FOLDER]:
+            return
+        self._delete_folder(row)
+
+    def _folder_new_vm_cb(self, _src):
+        row = self.current_row()
+        conn = self.current_conn()
+        if not row or not row[ROW_IS_FOLDER] or not conn:
+            return
+
+        # Remember which folder to place the new VM into
+        self._pending_vm_folder = (conn.get_uri(), row[ROW_FOLDER_ID])
+        self.new_vm(_src)
+
     def row_activated(self, _src, *args):
         ignore = args
         conn = self.current_conn()
         vm = self.current_vm()
+        row = self.current_row()
         if conn is None:
             return  # pragma: no cover
 
         if vm:
             self.show_vm(_src)
+        elif row and row[ROW_IS_FOLDER]:
+            # Toggle folder expand/collapse on double-click
+            vmlist = self.widget("vm-list")
+            path = self.model.get_path(row.iter)
+            if vmlist.row_expanded(path):
+                vmlist.collapse_row(path)
+            else:
+                vmlist.expand_row(path, False)
         elif conn.is_disconnected():
             self.open_conn()
         else:
@@ -483,10 +610,14 @@ class vmmManager(vmmGObjectUI):
     def do_delete(self, ignore=None):
         conn = self.current_conn()
         vm = self.current_vm()
-        if vm is None:
-            self._do_delete_conn(conn)
-        else:
+        row = self.current_row()
+
+        if vm is not None:
             vmmenu.VMActionUI.delete(self, vm)
+        elif row and row[ROW_IS_FOLDER]:
+            self._delete_folder(row)
+        elif conn is not None:
+            self._do_delete_conn(conn)
 
     def _do_delete_conn(self, conn):
         result = self.err.yes_no(
@@ -547,22 +678,47 @@ class vmmManager(vmmGObjectUI):
     def vm_added(self, conn, vm):
         vm_row = self._build_row(None, vm)
         conn_row = self.get_row(conn)
-        self.model.append(conn_row.iter, vm_row)
+
+        # Ensure folders are loaded before placing VMs
+        self._load_folders(conn)
+
+        # Check for pending folder assignment (from "New VM" in folder menu)
+        folder_id = None
+        if (self._pending_vm_folder and
+                self._pending_vm_folder[0] == conn.get_uri()):
+            folder_id = self._pending_vm_folder[1]
+            self._pending_vm_folder = None
+
+        # Otherwise check saved folder assignment
+        if not folder_id:
+            folder_data = self.config.get_conn_folder_data(conn.get_uri())
+            folder_id = folder_data.get("vm_placements", {}).get(
+                vm.get_uuid())
+
+        parent_iter = conn_row.iter
+        if folder_id:
+            folder_row = self._get_folder_row(conn, folder_id)
+            if folder_row:
+                parent_iter = folder_row.iter
+
+        self.model.append(parent_iter, vm_row)
+
+        # Persist if we placed VM in a folder
+        if folder_id and parent_iter != conn_row.iter:
+            self._save_folders(conn)
 
         vm.connect("state-changed", self.vm_changed)
         vm.connect("resources-sampled", self.vm_row_updated)
         vm.connect("inspection-changed", self.vm_inspection_changed)
 
-        # Expand a connection when adding a vm to it
-        self.widget("vm-list").expand_row(conn_row.path, False)
+        # Expand parent so new VM is visible
+        parent_path = self.model.get_path(parent_iter)
+        self.widget("vm-list").expand_row(parent_path, False)
 
     def vm_removed(self, conn, vm):
-        parent = self.get_row(conn).iter
-        for rowidx in range(self.model.iter_n_children(parent)):
-            rowiter = self.model.iter_nth_child(parent, rowidx)
-            if self.model[rowiter][ROW_HANDLE] == vm:
-                self.model.remove(rowiter)
-                break
+        row = self.get_row(vm)
+        if row is not None:
+            self.model.remove(row.iter)
 
     def _build_conn_hint(self, conn):
         hint = conn.get_uri()
@@ -622,8 +778,274 @@ class vmmManager(vmmGObjectUI):
         row.insert(ROW_IS_VM_RUNNING, bool(vm) and vm.is_active())
         row.insert(ROW_COLOR, color)
         row.insert(ROW_INSPECTION_OS_ICON, os_icon)
+        row.insert(ROW_IS_FOLDER, False)
+        row.insert(ROW_FOLDER_ID, "")
 
         return row
+
+    def _build_folder_row(self, folder):
+        name = folder.name
+        markup = "<span size='smaller' weight='bold'>%s</span>" % (
+            xmlutil.xml_escape(name))
+
+        row = []
+        row.insert(ROW_HANDLE, folder)
+        row.insert(ROW_SORT_KEY, name)
+        row.insert(ROW_MARKUP, markup)
+        row.insert(ROW_STATUS_ICON, None)
+        row.insert(ROW_HINT, "")
+        row.insert(ROW_IS_CONN, False)
+        row.insert(ROW_IS_CONN_CONNECTED, False)
+        row.insert(ROW_IS_VM, False)
+        row.insert(ROW_IS_VM_RUNNING, False)
+        row.insert(ROW_COLOR, None)
+        row.insert(ROW_INSPECTION_OS_ICON, None)
+        row.insert(ROW_IS_FOLDER, True)
+        row.insert(ROW_FOLDER_ID, folder.folder_id)
+        return row
+
+    def _get_folder_row(self, conn, folder_id):
+        conn_row = self.get_row(conn)
+        if conn_row is None:
+            return None
+
+        def _walk(rowiter):
+            while rowiter:
+                row = self.model[rowiter]
+                if row[ROW_IS_FOLDER] and row[ROW_FOLDER_ID] == folder_id:
+                    return row
+                if self.model.iter_has_child(rowiter):
+                    ret = _walk(self.model.iter_nth_child(rowiter, 0))
+                    if ret:
+                        return ret
+                rowiter = self.model.iter_next(rowiter)
+            return None
+
+        child = self.model.iter_children(conn_row.iter)
+        if child:
+            return _walk(child)
+        return None
+
+    def _get_conn_for_row(self, row):
+        if row[ROW_IS_CONN]:
+            return row[ROW_HANDLE]
+        if row[ROW_IS_VM]:
+            return row[ROW_HANDLE].conn
+        # folder — walk up
+        rowiter = self.model.iter_parent(row.iter)
+        while rowiter:
+            parent_row = self.model[rowiter]
+            if parent_row[ROW_IS_CONN]:
+                return parent_row[ROW_HANDLE]
+            rowiter = self.model.iter_parent(rowiter)
+        return None
+
+    def _load_folders(self, conn):
+        conn_row = self.get_row(conn)
+        if conn_row is None:
+            return
+
+        # Skip if folders are already loaded under this connection
+        child = self.model.iter_children(conn_row.iter)
+        while child:
+            if self.model[child][ROW_IS_FOLDER]:
+                return
+            child = self.model.iter_next(child)
+
+        folder_data = self.config.get_conn_folder_data(conn.get_uri())
+        folders = folder_data.get("folders", [])
+
+        # Build folders in order: parents before children (topological)
+        created = {}
+        remaining = list(folders)
+        max_iters = len(remaining) + 1
+        while remaining and max_iters > 0:
+            max_iters -= 1
+            still_remaining = []
+            for fdata in remaining:
+                parent_id = fdata.get("parent")
+                if parent_id is None:
+                    parent_iter = conn_row.iter
+                elif parent_id in created:
+                    parent_iter = created[parent_id]
+                else:
+                    still_remaining.append(fdata)
+                    continue
+
+                folder = vmmFolder(
+                    fdata["id"], fdata["name"],
+                    conn.get_uri(), parent_id)
+                folder_row = self._build_folder_row(folder)
+                new_iter = self.model.append(parent_iter, folder_row)
+                created[fdata["id"]] = new_iter
+            remaining = still_remaining
+
+    def _save_folders(self, conn):
+        conn_row = self.get_row(conn)
+        if conn_row is None:
+            return
+
+        folders = []
+        vm_placements = {}
+
+        def _walk(rowiter, parent_folder_id):
+            while rowiter:
+                row = self.model[rowiter]
+                if row[ROW_IS_FOLDER]:
+                    fid = row[ROW_FOLDER_ID]
+                    folders.append({
+                        "id": fid,
+                        "name": row[ROW_HANDLE].name,
+                        "parent": parent_folder_id,
+                    })
+                    child = self.model.iter_children(rowiter)
+                    if child:
+                        _walk(child, fid)
+                elif row[ROW_IS_VM]:
+                    if parent_folder_id is not None:
+                        vm = row[ROW_HANDLE]
+                        vm_placements[vm.get_uuid()] = parent_folder_id
+                rowiter = self.model.iter_next(rowiter)
+
+        child = self.model.iter_children(conn_row.iter)
+        if child:
+            _walk(child, None)
+
+        data = {"folders": folders, "vm_placements": vm_placements}
+        self.config.set_conn_folder_data(conn.get_uri(), data)
+
+    def _add_folder(self, conn, name, parent_row=None):
+        import uuid as _uuid
+        folder = vmmFolder(str(_uuid.uuid4()), name, conn.get_uri())
+
+        if parent_row is not None:
+            if parent_row[ROW_IS_FOLDER]:
+                folder.parent_folder_id = parent_row[ROW_FOLDER_ID]
+            parent_iter = parent_row.iter
+        else:
+            conn_row = self.get_row(conn)
+            parent_iter = conn_row.iter
+
+        folder_row = self._build_folder_row(folder)
+        self.model.append(parent_iter, folder_row)
+
+        # Expand parent so new folder is visible
+        parent_path = self.model.get_path(parent_iter)
+        self.widget("vm-list").expand_row(parent_path, False)
+
+        self._save_folders(conn)
+
+    def _rename_folder(self, folder_row):
+        folder = folder_row[ROW_HANDLE]
+        conn = self._get_conn_for_row(folder_row)
+
+        dialog = Gtk.MessageDialog(
+            transient_for=self.topwin,
+            modal=True,
+            message_type=Gtk.MessageType.QUESTION,
+            buttons=Gtk.ButtonsType.OK_CANCEL,
+            text=_("Rename folder"))
+        dialog.set_default_response(Gtk.ResponseType.OK)
+
+        entry = Gtk.Entry()
+        entry.set_text(folder.name)
+        entry.set_activates_default(True)
+        dialog.get_content_area().pack_start(entry, True, True, 0)
+        entry.show()
+
+        response = dialog.run()
+        new_name = entry.get_text().strip()
+        dialog.destroy()
+
+        if response != Gtk.ResponseType.OK or not new_name:
+            return
+
+        folder.name = new_name
+        folder_row[ROW_SORT_KEY] = new_name
+        folder_row[ROW_MARKUP] = (
+            "<span size='smaller' weight='bold'>%s</span>" %
+            xmlutil.xml_escape(new_name))
+        self._save_folders(conn)
+
+    def _delete_folder(self, folder_row):
+        conn = self._get_conn_for_row(folder_row)
+        parent_iter = self.model.iter_parent(folder_row.iter)
+
+        # Move all children up to the folder's parent
+        child = self.model.iter_children(folder_row.iter)
+        children_data = []
+        while child:
+            children_data.append([self.model[child][i]
+                                  for i in range(self.model.get_n_columns())])
+            child = self.model.iter_next(child)
+
+        # Re-insert children under the parent before removing folder
+        for cdata in children_data:
+            new_iter = self.model.append(parent_iter, cdata)
+            # If moved child is a folder, update its parent_folder_id
+            row = self.model[new_iter]
+            if row[ROW_IS_FOLDER]:
+                parent_row = self.model[parent_iter]
+                if parent_row[ROW_IS_FOLDER]:
+                    row[ROW_HANDLE].parent_folder_id = parent_row[ROW_FOLDER_ID]
+                else:
+                    row[ROW_HANDLE].parent_folder_id = None
+
+        self.model.remove(folder_row.iter)
+        self._save_folders(conn)
+
+    def _move_row_to_target(self, source_row, target_iter):
+        """Move a VM or folder row to a new parent (folder or connection)."""
+        source_data = [source_row[i]
+                       for i in range(self.model.get_n_columns())]
+
+        # For folders, we also need to move all descendants
+        descendants = []
+        if source_row[ROW_IS_FOLDER]:
+            self._collect_descendants(source_row.iter, descendants)
+
+        self.model.remove(source_row.iter)
+        new_iter = self.model.append(target_iter, source_data)
+
+        # Re-insert descendants under the moved folder
+        if descendants:
+            self._reinsert_descendants(new_iter, descendants)
+
+        # Update parent_folder_id for folders
+        new_row = self.model[new_iter]
+        if new_row[ROW_IS_FOLDER]:
+            target_row = self.model[target_iter]
+            if target_row[ROW_IS_FOLDER]:
+                new_row[ROW_HANDLE].parent_folder_id = target_row[ROW_FOLDER_ID]
+            else:
+                new_row[ROW_HANDLE].parent_folder_id = None
+
+        # Expand target and select the moved row
+        vmlist = self.widget("vm-list")
+        target_path = self.model.get_path(target_iter)
+        vmlist.expand_row(target_path, False)
+        new_path = self.model.get_path(new_iter)
+        vmlist.get_selection().select_path(new_path)
+        vmlist.scroll_to_cell(new_path, None, False, 0, 0)
+
+    def _collect_descendants(self, parent_iter, result):
+        """Collect all descendant rows as (depth, row_data) tuples."""
+        child = self.model.iter_children(parent_iter)
+        while child:
+            row_data = [self.model[child][i]
+                        for i in range(self.model.get_n_columns())]
+            sub_descendants = []
+            if self.model.iter_has_child(child):
+                self._collect_descendants(child, sub_descendants)
+            result.append((row_data, sub_descendants))
+            child = self.model.iter_next(child)
+
+    def _reinsert_descendants(self, parent_iter, descendants):
+        """Re-insert collected descendants under a new parent."""
+        for row_data, sub_descendants in descendants:
+            new_iter = self.model.append(parent_iter, row_data)
+            if sub_descendants:
+                self._reinsert_descendants(new_iter, sub_descendants)
 
     def _conn_added(self, _src, conn):
         # Make sure error page isn't showing
@@ -638,6 +1060,11 @@ class vmmManager(vmmGObjectUI):
         conn.connect("vm-removed", self.vm_removed)
         conn.connect("resources-sampled", self.conn_row_updated)
         conn.connect("state-changed", self.conn_state_changed)
+
+        # Load folders if connection is already active, otherwise
+        # conn_state_changed will load them when it becomes active
+        if conn.is_active():
+            self._load_folders(conn)
 
         for vm in conn.list_vms():
             self.vm_added(conn, vm)
@@ -733,6 +1160,9 @@ class vmmManager(vmmGObjectUI):
 
         if not conn.is_active():
             self._remove_child_rows(row)
+        else:
+            # Reload folders when connection becomes active
+            self._load_folders(conn)
 
         self.conn_row_updated(conn)
         self.update_current_selection()
@@ -793,6 +1223,116 @@ class vmmManager(vmmGObjectUI):
         self.widget("menu_edit_details").set_sensitive(show_details)
         self.widget("menu_host_details").set_sensitive(host_details)
 
+    #########################
+    # Drag-and-drop methods #
+    #########################
+
+    def _dnd_is_valid_drop(self, model, source_iter, target_iter):
+        """Check if dropping source onto target is valid."""
+        if source_iter is None or target_iter is None:
+            return False
+
+        source_row = model[source_iter]
+        target_row = model[target_iter]
+
+        # Can't drag connections
+        if source_row[ROW_IS_CONN]:
+            return False
+
+        # Can only drop onto folders or connections
+        if target_row[ROW_IS_VM]:
+            return False
+
+        # Same connection only
+        source_conn = self._get_conn_for_row(source_row)
+        target_conn = self._get_conn_for_row(target_row)
+        if source_conn != target_conn:
+            return False
+
+        # Don't drop on current parent (no-op)
+        parent_iter = model.iter_parent(source_iter)
+        if parent_iter and model.get_path(parent_iter) == model.get_path(target_iter):
+            return False
+
+        # Don't drop folder onto itself or its descendants
+        if source_row[ROW_IS_FOLDER]:
+            check = target_iter
+            source_path = model.get_path(source_iter)
+            while check:
+                if model.get_path(check) == source_path:
+                    return False
+                check = model.iter_parent(check)
+
+        return True
+
+    def _dnd_data_get(self, treeview, context, selection, info, timestamp):
+        model, source_iter = treeview.get_selection().get_selected()
+        if source_iter is None:
+            return
+        if model[source_iter][ROW_IS_CONN]:
+            return
+
+        # Use a TreeRowReference so the path stays valid after model changes
+        path = model.get_path(source_iter)
+        self._dnd_source_ref = Gtk.TreeRowReference.new(model, path)
+        selection.set(selection.get_target(), 8, b"vmlist-dnd")
+
+    def _dnd_drag_motion(self, treeview, context, x, y, timestamp):
+        target_info = treeview.get_dest_row_at_pos(x, y)
+        if target_info is None:
+            Gdk.drag_status(context, 0, timestamp)
+            return True
+
+        path, pos = target_info
+        model = treeview.get_model()
+        target_iter = model.get_iter(path)
+
+        sel_model, source_iter = treeview.get_selection().get_selected()
+        if not self._dnd_is_valid_drop(model, source_iter, target_iter):
+            Gdk.drag_status(context, 0, timestamp)
+            return True
+
+        Gdk.drag_status(context, Gdk.DragAction.MOVE, timestamp)
+        treeview.set_drag_dest_row(path, Gtk.TreeViewDropPosition.INTO_OR_AFTER)
+        return True
+
+    def _dnd_data_received(self, treeview, context, x, y,
+                           selection, info, timestamp):
+        model = treeview.get_model()
+
+        # Get source from stored row reference
+        if not hasattr(self, '_dnd_source_ref') or self._dnd_source_ref is None:
+            context.finish(False, False, timestamp)
+            return
+
+        source_path = self._dnd_source_ref.get_path()
+        self._dnd_source_ref = None
+        if source_path is None:
+            context.finish(False, False, timestamp)
+            return
+
+        source_iter = model.get_iter(source_path)
+
+        target_info = treeview.get_dest_row_at_pos(x, y)
+        if target_info is None:
+            context.finish(False, False, timestamp)
+            return
+
+        target_path, pos = target_info
+        target_iter = model.get_iter(target_path)
+
+        if not self._dnd_is_valid_drop(model, source_iter, target_iter):
+            context.finish(False, False, timestamp)
+            return
+
+        source_row = model[source_iter]
+        conn = self._get_conn_for_row(source_row)
+
+        self._move_row_to_target(source_row, target_iter)
+        self._save_folders(conn)
+
+        context.finish(True, False, timestamp)
+
     def popup_vm_menu_key(self, widget_ignore, event):
         if Gdk.keyval_name(event.keyval) != "Menu":
             return False  # pragma: no cover
@@ -813,15 +1353,127 @@ class vmmManager(vmmGObjectUI):
         self.popup_vm_menu(self.model, self.model.get_iter(path), event)
         return False
 
+    def _build_move_to_folder_submenu(self, vm_row):
+        """Build a dynamic submenu listing all folders (and connection root)
+        the selected VM can be moved to."""
+        menu = Gtk.Menu()
+        conn = self._get_conn_for_row(vm_row)
+        if conn is None:
+            return menu
+
+        conn_row = self.get_row(conn)
+        if conn_row is None:
+            return menu
+
+        # Option to move to connection root
+        current_parent = self.model.iter_parent(vm_row.iter)
+        is_at_root = (current_parent is not None and
+                      self.model[current_parent][ROW_IS_CONN])
+
+        item = Gtk.MenuItem.new_with_label(
+            "/ (%s)" % conn.get_pretty_desc())
+        item.set_sensitive(not is_at_root)
+        item.connect("activate",
+                     lambda _src: self._move_vm_to_target_action(
+                         vm_row, conn_row))
+        menu.add(item)
+
+        if self._count_folders(conn_row.iter) > 0:
+            menu.add(Gtk.SeparatorMenuItem())
+
+        # Recursively add folder entries
+        self._add_folder_menu_items(menu, conn_row.iter, vm_row, "")
+
+        menu.show_all()
+        return menu
+
+    def _count_folders(self, parent_iter):
+        count = 0
+        child = self.model.iter_children(parent_iter)
+        while child:
+            if self.model[child][ROW_IS_FOLDER]:
+                count += 1
+                count += self._count_folders(child)
+            child = self.model.iter_next(child)
+        return count
+
+    def _add_folder_menu_items(self, menu, parent_iter, vm_row, prefix):
+        child = self.model.iter_children(parent_iter)
+        while child:
+            if self.model[child][ROW_IS_FOLDER]:
+                folder = self.model[child][ROW_HANDLE]
+                label = prefix + folder.name
+
+                # Check if VM is already in this folder
+                vm_parent = self.model.iter_parent(vm_row.iter)
+                is_current = (vm_parent is not None and
+                              self.model.get_path(vm_parent) ==
+                              self.model.get_path(child))
+
+                item = Gtk.MenuItem.new_with_label(label)
+                item.set_sensitive(not is_current)
+
+                # Capture child iter via row reference for the callback
+                child_path = self.model.get_path(child)
+                child_ref = Gtk.TreeRowReference.new(self.model, child_path)
+                item.connect("activate",
+                             lambda _src, ref=child_ref: (
+                                 self._move_vm_via_menu(vm_row, ref)))
+                menu.add(item)
+
+                # Recurse into subfolders
+                self._add_folder_menu_items(
+                    menu, child, vm_row, prefix + folder.name + " / ")
+            child = self.model.iter_next(child)
+
+    def _move_vm_to_target_action(self, vm_row, target_row):
+        conn = self._get_conn_for_row(vm_row)
+        self._move_row_to_target(vm_row, target_row.iter)
+        self._save_folders(conn)
+
+    def _move_vm_via_menu(self, vm_row, target_ref):
+        target_path = target_ref.get_path()
+        if target_path is None:
+            return
+        target_iter = self.model.get_iter(target_path)
+        conn = self._get_conn_for_row(vm_row)
+        self._move_row_to_target(vm_row, target_iter)
+        self._save_folders(conn)
+
     def popup_vm_menu(self, model, _iter, event):
-        if model.iter_parent(_iter) is not None:
-            # Popup the vm menu
-            vm = model[_iter][ROW_HANDLE]
+        row = model[_iter]
+        if row[ROW_IS_VM]:
+            # Popup the vm menu with "Move to Folder" submenu
+            vm = row[ROW_HANDLE]
             self.vmmenu.update_widget_states(vm)
+
+            # Remove old "Move to Folder" item if present
+            for child in self.vmmenu.get_children():
+                if getattr(child, '_is_move_to_folder', False):
+                    self.vmmenu.remove(child)
+
+            # Add dynamic "Move to Folder" submenu
+            conn = self._get_conn_for_row(row)
+            if conn and not conn.is_disconnected():
+                sep = Gtk.SeparatorMenuItem()
+                sep._is_move_to_folder = True
+                self.vmmenu.add(sep)
+
+                move_item = Gtk.MenuItem.new_with_mnemonic(
+                    _("_Move to Folder"))
+                move_item._is_move_to_folder = True
+                move_item.set_submenu(
+                    self._build_move_to_folder_submenu(row))
+                self.vmmenu.add(move_item)
+                self.vmmenu.show_all()
+
             self.vmmenu.popup_at_pointer(event)
-        else:
+        elif row[ROW_IS_FOLDER]:
+            # Popup the folder menu
+            self.foldermenu.popup_at_pointer(event)
+        elif row[ROW_IS_CONN]:
             # Pop up connection menu
-            conn = model[_iter][ROW_HANDLE]
+            conn = row[ROW_HANDLE]
             disconn = conn.is_disconnected()
             conning = conn.is_connecting()
 
@@ -836,36 +1488,73 @@ class vmmManager(vmmGObjectUI):
     # Stats methods #
     #################
 
+    def _folder_aware_sort(self, model, iter1, iter2):
+        """
+        Folders sort before VMs at the same level,
+        and among themselves alphabetically.
+        Returns (handled, result) where handled=True means we returned
+        a sort value, False means caller should use its own comparison.
+        """
+        is_folder1 = model[iter1][ROW_IS_FOLDER]
+        is_folder2 = model[iter2][ROW_IS_FOLDER]
+        if is_folder1 and not is_folder2:
+            return True, -1
+        if not is_folder1 and is_folder2:
+            return True, 1
+        if is_folder1 and is_folder2:
+            key1 = str(model[iter1][ROW_SORT_KEY]).lower()
+            key2 = str(model[iter2][ROW_SORT_KEY]).lower()
+            return True, _cmp(key1, key2)
+        return False, 0
+
     def vmlist_name_sorter(self, model, iter1, iter2, ignore):
+        handled, result = self._folder_aware_sort(model, iter1, iter2)
+        if handled:
+            return result
         key1 = str(model[iter1][ROW_SORT_KEY]).lower()
         key2 = str(model[iter2][ROW_SORT_KEY]).lower()
         return _cmp(key1, key2)
 
     def vmlist_guest_cpu_usage_sorter(self, model, iter1, iter2, ignore):
+        handled, result = self._folder_aware_sort(model, iter1, iter2)
+        if handled:
+            return result
         obj1 = model[iter1][ROW_HANDLE]
         obj2 = model[iter2][ROW_HANDLE]
 
         return _cmp(obj1.guest_cpu_time_percentage(), obj2.guest_cpu_time_percentage())
 
     def vmlist_host_cpu_usage_sorter(self, model, iter1, iter2, ignore):
+        handled, result = self._folder_aware_sort(model, iter1, iter2)
+        if handled:
+            return result
         obj1 = model[iter1][ROW_HANDLE]
         obj2 = model[iter2][ROW_HANDLE]
 
         return _cmp(obj1.host_cpu_time_percentage(), obj2.host_cpu_time_percentage())
 
     def vmlist_memory_usage_sorter(self, model, iter1, iter2, ignore):
+        handled, result = self._folder_aware_sort(model, iter1, iter2)
+        if handled:
+            return result
         obj1 = model[iter1][ROW_HANDLE]
         obj2 = model[iter2][ROW_HANDLE]
 
         return _cmp(obj1.stats_memory(), obj2.stats_memory())
 
     def vmlist_disk_io_sorter(self, model, iter1, iter2, ignore):
+        handled, result = self._folder_aware_sort(model, iter1, iter2)
+        if handled:
+            return result
         obj1 = model[iter1][ROW_HANDLE]
         obj2 = model[iter2][ROW_HANDLE]
 
         return _cmp(obj1.disk_io_rate(), obj2.disk_io_rate())
 
     def vmlist_network_usage_sorter(self, model, iter1, iter2, ignore):
+        handled, result = self._folder_aware_sort(model, iter1, iter2)
+        if handled:
+            return result
         obj1 = model[iter1][ROW_HANDLE]
         obj2 = model[iter2][ROW_HANDLE]
 

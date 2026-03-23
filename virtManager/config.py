@@ -612,6 +612,21 @@ class vmmConfig:
         self.conf.set("/manager-window-width", w)
         self.conf.set("/manager-window-height", h)
 
+    # Per-connection folder data
+    def get_conn_folder_data(self, uri):
+        import json
+        raw = self.get_perconn(uri, "/folder-data")
+        if not raw:
+            return {"folders": [], "vm_placements": {}}
+        try:
+            return json.loads(raw)
+        except Exception:
+            return {"folders": [], "vm_placements": {}}
+
+    def set_conn_folder_data(self, uri, data):
+        import json
+        self.set_perconn(uri, "/folder-data", json.dumps(data))
+
     # URI autoconnect
     def get_conn_autoconnect(self, uri):
         uris = self.conf.get("/connections/autoconnect")

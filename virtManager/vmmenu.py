@@ -119,7 +119,7 @@ class VMActionMenu(_VMMenu):
 
         for child in self.get_children():
             name = getattr(child, "vmm_widget_name", None)
-            if child.get_submenu():
+            if child.get_submenu() and hasattr(child.get_submenu(), "update_widget_states"):
                 child.get_submenu().update_widget_states(vm)
             if name in statemap:
                 child.set_sensitive(statemap[name])
