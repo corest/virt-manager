@@ -101,6 +101,8 @@ class vmmManager(vmmGObjectUI):
         self.connmenu_items = {}
         self._dnd_source_ref = None
         self._pending_vm_folder = None  # (conn_uri, folder_id) for next new VM
+        self._vm_tabs = {}  # key -> vmmVMTab instances for tab mode
+        self._tab_paned = None  # GtkPaned for split layout in tab mode
 
         self.builder.connect_signals(
             {
@@ -159,6 +161,10 @@ class vmmManager(vmmGObjectUI):
         self._config_polling_change_cb(COL_NETWORK)
         self._config_polling_change_cb(COL_MEM)
 
+        # Tab mode: connect notebook switch-page for tab management
+        self.widget("vm-notebook").connect(
+            "switch-page", self._on_vm_notebook_switch_page)
+
         connmanager = vmmConnectionManager.get_instance()
         connmanager.connect("conn-added", self._conn_added)
         connmanager.connect("conn-removed", self._conn_removed)
@@ -187,6 +193,11 @@ class vmmManager(vmmGObjectUI):
             return
 
         log.debug("Closing manager")
+
+        # Close all VM tabs
+        for key in list(self._vm_tabs.keys()):
+            self._close_vm_tab_by_key(key)
+
         self.prev_position = self.topwin.get_position()
         self.topwin.hide()
         vmmEngine.get_instance().decrement_window_counter()
@@ -199,6 +210,11 @@ class vmmManager(vmmGObjectUI):
         self.memcol = None
         self.hostcpucol = None
         self.netcol = None
+
+        # Clean up VM tabs
+        for key in list(self._vm_tabs.keys()):
+            self._close_vm_tab_by_key(key)
+        self._vm_tabs = {}
 
         self.shutdownmenu.destroy()
         self.shutdownmenu = None
@@ -519,7 +535,239 @@ class vmmManager(vmmGObjectUI):
         vmmHost.show_instance(self, conn)
 
     def show_vm(self, _src):
-        vmmenu.VMActionUI.show(self, self.current_vm())
+        vm = self.current_vm()
+        if not vm:
+            return
+        if self.config.get_vm_open_in_tabs():
+            self._show_vm_in_tab(vm)
+        else:
+            vmmenu.VMActionUI.show(self, vm)
+
+    ###########################
+    # VM Tab mode management  #
+    ###########################
+
+    def _setup_split_layout(self):
+        """
+        Rearrange the manager window into a split pane layout:
+        Left side: VM list (always visible), Right side: VM tab notebook.
+        Called once when the first VM tab is opened.
+        """
+        notebook = self.widget("vm-notebook")
+        scrolled = self.widget("scrolledwindow1")
+
+        # Remove extra pages (error page, etc.) from notebook
+        while notebook.get_n_pages() > 0:
+            notebook.remove_page(0)
+
+        # Remove the scrolled window from the notebook
+        # (it was page 0, already removed above, but it's still parented)
+        parent = scrolled.get_parent()
+        if parent:
+            parent.remove(scrolled)
+
+        # Remove notebook from its parent (the main vbox)
+        nb_parent = notebook.get_parent()
+        nb_parent.remove(notebook)
+
+        # Create horizontal paned: left = VM list, right = tabs
+        self._tab_paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        self._tab_paned.pack1(scrolled, resize=False, shrink=False)
+        self._tab_paned.pack2(notebook, resize=True, shrink=True)
+        self._tab_paned.set_position(220)
+        self._tab_paned.show_all()
+
+        # Add paned to the main vbox where notebook was
+        nb_parent.pack_start(self._tab_paned, True, True, 0)
+
+        # Notebook now only holds VM tabs — show tabs when >1
+        notebook.set_show_tabs(False)
+
+    def _teardown_split_layout(self):
+        """
+        Restore original layout: notebook with VM list as page 0.
+        Called when the last VM tab is closed.
+        """
+        if not self._tab_paned:
+            return
+
+        notebook = self.widget("vm-notebook")
+        scrolled = self.widget("scrolledwindow1")
+
+        # Remove children from paned
+        self._tab_paned.remove(scrolled)
+        self._tab_paned.remove(notebook)
+
+        # Remove paned from vbox
+        vbox_parent = self._tab_paned.get_parent()
+        vbox_parent.remove(self._tab_paned)
+        self._tab_paned.destroy()
+        self._tab_paned = None
+
+        # Re-add scrolled window as page 0 of notebook
+        notebook.insert_page(scrolled, Gtk.Label(label=_("Manager")), 0)
+        notebook.set_show_tabs(False)
+        notebook.set_current_page(0)
+
+        # Re-add notebook to vbox
+        vbox_parent.pack_start(notebook, True, True, 0)
+
+        scrolled.show_all()
+
+    def _show_vm_in_tab(self, vm):
+        from .vmtab import vmmVMTab
+
+        key = "%s+%s" % (vm.conn.get_uri(), vm.get_uuid())
+        notebook = self.widget("vm-notebook")
+
+        # If tab already exists, just switch to it
+        if key in self._vm_tabs:
+            tab = self._vm_tabs[key]
+            for i in range(notebook.get_n_pages()):
+                if notebook.get_nth_page(i) is tab.tab_content:
+                    notebook.set_current_page(i)
+                    return
+
+        # First VM tab: set up the split layout
+        if not self._vm_tabs:
+            self._setup_split_layout()
+
+        # Create new tab
+        tab = vmmVMTab.get_instance(self, vm)
+        if not tab:
+            return
+        self._vm_tabs[key] = tab
+
+        tab.connect("tab-closed", self._on_tab_closed_cb, key)
+        tab.connect("tab-title-changed", self._on_tab_title_changed_cb, key)
+        tab.connect("fullscreen-changed",
+                    self._on_tab_fullscreen_changed_cb)
+
+        # Create tab label with close button
+        label_box = self._create_tab_label(vm, key)
+
+        page_num = notebook.append_page(tab.tab_content, label_box)
+        notebook.set_tab_reorderable(tab.tab_content, True)
+        notebook.set_current_page(page_num)
+
+        # Always show tab bar when VM tabs are open
+        notebook.set_show_tabs(True)
+
+    def _create_tab_label(self, vm, key):
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+
+        label = Gtk.Label(label=vm.get_name_or_title())
+        label.set_tooltip_text(vm.get_name_or_title())
+        box.pack_start(label, False, False, 0)
+
+        close_btn = Gtk.Button()
+        close_btn.set_relief(Gtk.ReliefStyle.NONE)
+        close_btn.set_focus_on_click(False)
+        close_image = Gtk.Image.new_from_icon_name(
+            "window-close", Gtk.IconSize.MENU)
+        close_btn.add(close_image)
+        close_btn.connect("clicked", self._on_tab_close_clicked, key)
+        box.pack_start(close_btn, False, False, 0)
+
+        # Make the close button smaller
+        css = Gtk.CssProvider()
+        css.load_from_data(
+            b"button { padding: 0px; min-height: 0px; min-width: 0px; }")
+        close_btn.get_style_context().add_provider(
+            css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        box.show_all()
+        return box
+
+    def _close_vm_tab_by_key(self, key):
+        if key not in self._vm_tabs:
+            return
+
+        tab = self._vm_tabs.pop(key)
+        notebook = self.widget("vm-notebook")
+
+        # Remove page from notebook
+        for i in range(notebook.get_n_pages()):
+            if notebook.get_nth_page(i) is tab.tab_content:
+                notebook.remove_page(i)
+                break
+
+        tab.close()
+        tab.cleanup()
+
+        if not self._vm_tabs:
+            # Last tab closed — restore original layout
+            self._teardown_split_layout()
+            self.topwin.set_title(_("Virtual Machine Manager"))
+        else:
+            notebook.set_show_tabs(True)
+
+    def _get_tab_for_page(self, page_widget):
+        for key, tab in self._vm_tabs.items():
+            if tab.tab_content is page_widget:
+                return tab
+        return None
+
+    def _on_tab_close_clicked(self, _btn, key):
+        self._close_vm_tab_by_key(key)
+
+    def _on_tab_closed_cb(self, tab, key):
+        self._close_vm_tab_by_key(key)
+
+    def _on_tab_title_changed_cb(self, tab, title, key):
+        notebook = self.widget("vm-notebook")
+        label_box = notebook.get_tab_label(tab.tab_content)
+        if label_box:
+            children = label_box.get_children()
+            if children:
+                children[0].set_label(tab.vm.get_name_or_title())
+                children[0].set_tooltip_text(title)
+
+    def _on_tab_fullscreen_changed_cb(self, tab, do_fullscreen):
+        notebook = self.widget("vm-notebook")
+        if do_fullscreen:
+            notebook.set_show_tabs(False)
+            # Hide the VM list sidebar during fullscreen
+            if self._tab_paned:
+                self.widget("scrolledwindow1").hide()
+        else:
+            notebook.set_show_tabs(True)
+            if self._tab_paned:
+                self.widget("scrolledwindow1").show()
+
+    def _on_vm_notebook_switch_page(self, notebook, page, page_num):
+        if not self._vm_tabs:
+            return
+
+        tab = self._get_tab_for_page(page)
+        if tab:
+            self.topwin.set_title(tab.get_title())
+
+    def _on_vmlist_selection_changed_for_tabs(self):
+        """Switch to existing VM tab when VM is selected in the list."""
+        if not self._vm_tabs:
+            return
+        vm = self.current_vm()
+        if not vm:
+            return
+        key = "%s+%s" % (vm.conn.get_uri(), vm.get_uuid())
+        if key not in self._vm_tabs:
+            return
+        tab = self._vm_tabs[key]
+        notebook = self.widget("vm-notebook")
+        for i in range(notebook.get_n_pages()):
+            if notebook.get_nth_page(i) is tab.tab_content:
+                notebook.set_current_page(i)
+                return
+
+    def show_vm_in_tab(self, vm):
+        """Public method for external callers (vmmenu, engine)."""
+        self._show_vm_in_tab(vm)
+
+    def get_vm_tab(self, vm):
+        """Get the tab instance for a VM, if it exists."""
+        key = "%s+%s" % (vm.conn.get_uri(), vm.get_uuid())
+        return self._vm_tabs.get(key)
 
     def _new_folder_cb(self, _src):
         conn = self.current_conn()
@@ -1186,6 +1434,9 @@ class vmmManager(vmmGObjectUI):
         self.widget("vm-run").set_label(strip_text)
 
     def update_current_selection(self, ignore=None):
+        # In tab mode, switch to the VM's tab when selected in the list
+        self._on_vmlist_selection_changed_for_tabs()
+
         vm = self.current_vm()
         conn = self.current_conn()
 

@@ -27,6 +27,7 @@ virtmanager_sources = files(
   'systray.py',
   'virtmanager.py',
   'vmmenu.py',
+  'vmtab.py',
   'vmwindow.py',
   'xmleditor.py',
 )

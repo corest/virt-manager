@@ -319,6 +319,15 @@ class VMActionUI:
 
     @staticmethod
     def show(src, vm):
-        from .vmwindow import vmmVMWindow
+        from .config import vmmConfig
 
-        vmmVMWindow.get_instance(src, vm).show()
+        if vmmConfig.get_instance().get_vm_open_in_tabs():
+            from .manager import vmmManager
+
+            mgr = vmmManager.get_instance(src)
+            mgr.show()
+            mgr.show_vm_in_tab(vm)
+        else:
+            from .vmwindow import vmmVMWindow
+
+            vmmVMWindow.get_instance(src, vm).show()

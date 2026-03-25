@@ -27,6 +27,7 @@ ui_files = files(
   'snapshots.ui',
   'storagebrowse.ui',
   'tpmdetails.ui',
+  'vmtab.ui',
   'vmwindow.ui',
   'vsockdetails.ui',
   'xmleditor.ui',

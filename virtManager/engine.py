@@ -409,23 +409,40 @@ class vmmEngine(vmmGObject):
         if not vm:
             raise RuntimeError("%s does not have VM '%s'" % (uri, clistr))
 
-        from .vmwindow import vmmVMWindow
+        from .config import vmmConfig
 
-        details = vmmVMWindow.get_instance(None, vm)
+        if vmmConfig.get_instance().get_vm_open_in_tabs():
+            manager = self._get_manager()
+            manager.show()
+            manager.show_vm_in_tab(vm)
+            tab = manager.get_vm_tab(vm)
+            if tab:
+                if page == self.CLI_SHOW_DOMAIN_PERFORMANCE:
+                    tab.activate_performance_page()
+                elif page in [self.CLI_SHOW_DOMAIN_EDITOR,
+                              self.CLI_SHOW_DOMAIN_DELETE]:
+                    tab.activate_config_page()
+                elif page == self.CLI_SHOW_DOMAIN_CONSOLE:
+                    tab.activate_console_page()
+            details_or_tab = tab
+        else:
+            from .vmwindow import vmmVMWindow
 
-        if page == self.CLI_SHOW_DOMAIN_PERFORMANCE:
-            details.activate_performance_page()
-        elif page in [self.CLI_SHOW_DOMAIN_EDITOR, self.CLI_SHOW_DOMAIN_DELETE]:
-            details.activate_config_page()
-        elif page == self.CLI_SHOW_DOMAIN_CONSOLE:
-            details.activate_console_page()
-
-        details.show()
+            details = vmmVMWindow.get_instance(None, vm)
+            if page == self.CLI_SHOW_DOMAIN_PERFORMANCE:
+                details.activate_performance_page()
+            elif page in [self.CLI_SHOW_DOMAIN_EDITOR,
+                          self.CLI_SHOW_DOMAIN_DELETE]:
+                details.activate_config_page()
+            elif page == self.CLI_SHOW_DOMAIN_CONSOLE:
+                details.activate_console_page()
+            details.show()
+            details_or_tab = details
 
         if page == self.CLI_SHOW_DOMAIN_DELETE:
             from .delete import vmmDeleteDialog
 
-            vmmDeleteDialog.show_instance(details, vm)
+            vmmDeleteDialog.show_instance(details_or_tab, vm)
 
     def _get_manager(self):
         from .manager import vmmManager

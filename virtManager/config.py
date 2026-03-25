@@ -387,6 +387,16 @@ class vmmConfig:
     def set_view_system_tray(self, val):
         self.conf.set("/system-tray", val)
 
+    # VM open in tabs
+    def get_vm_open_in_tabs(self):
+        return self.conf.get("/vm-open-in-tabs")
+
+    def set_vm_open_in_tabs(self, val):
+        self.conf.set("/vm-open-in-tabs", val)
+
+    def on_vm_open_in_tabs_changed(self, cb):
+        return self.conf.notify_add("/vm-open-in-tabs", cb)
+
     # XML editor enabled
     def on_xmleditor_enabled_changed(self, cb):
         return self.conf.notify_add("/xmleditor-enabled", cb)

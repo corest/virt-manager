@@ -65,6 +65,12 @@
       <description>Show system tray icon while app is running</description>
     </key>
 
+    <key name="vm-open-in-tabs" type="b">
+      <default>false</default>
+      <summary>Open VMs as tabs in manager window</summary>
+      <description>When true, opening a VM embeds its details/console in a tab within the manager window instead of a separate window.</description>
+    </key>
+
     <key name="xmleditor-enabled" type="b">
       <default>false</default>
       <summary>Enable XML editing UI</summary>
